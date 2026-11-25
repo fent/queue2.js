@@ -1,11 +1,23 @@
 import { EventEmitter } from 'node:events';
 
+/**
+ * Pads `args` with `undefined` up to `targetLength` so a trailing callback
+ * lands in the parameter position expected by the worker.
+ */
 const padArgs = (args: unknown[], targetLength: number): void => {
   while (args.length < targetLength) {
     args.push(undefined);
   }
 };
 
+/**
+ * Two-stage concurrency-limited queue.
+ *
+ * Stage 1 (`worker1`) runs tasks in parallel up to `concurrency` and may
+ * replace a task in place via `this.inject(...)`. Stage 2 (`worker2`) receives
+ * completed stage-1 results in strict submission/injection order via `_ordered`.
+ * Both workers share the same `active` concurrency cap.
+ */
 class Queue2<
   TArgs extends readonly unknown[] = unknown[],
   TResults extends readonly unknown[] = unknown[],
@@ -17,17 +29,14 @@ class Queue2<
 
   public worker1: Queue2.Worker1<TArgs, TResults>;
   public worker2: Queue2.Worker2<TResults>;
-  public concurrency: number | undefined;
+  public concurrency: number;
   public queue: Queue2.Task[];
-  public running1: Queue2.Task[];
-  public running2: Queue2.Task[];
   public active: number;
   private _isWorker1Async: boolean;
   private _isWorker2Async: boolean;
-  private _num: number;
-  private _current: number;
+  private _ordered: Queue2.Task[];
+  private _completed = 0;
   private _generation = 0;
-  private _taskGenerations = new WeakMap<Queue2.Task, number>();
 
   /**
    * @param concurrency Number of parallel workers.
@@ -45,7 +54,7 @@ class Queue2<
   constructor(
     worker1: Queue2.Worker1<TArgs, TResults>,
     worker2: Queue2.Worker2<TResults>,
-    concurrency?: number,
+    concurrency = Infinity,
   ) {
     super();
 
@@ -55,11 +64,8 @@ class Queue2<
     this._isWorker2Async = worker2.constructor.name === 'AsyncFunction';
     this.concurrency = concurrency;
     this.queue = [];
-    this.running1 = [];
-    this.running2 = [];
+    this._ordered = [];
     this.active = 0;
-    this._num = 0;
-    this._current = 0;
   }
 
   /**
@@ -89,69 +95,41 @@ class Queue2<
     });
   }
 
+  /**
+   * Appends a task to both the pending queue and the ordered list, then
+   * starts stage 1 if a concurrency slot is available.
+   */
   private _enqueue(args: unknown[]): void {
-    const task: Queue2.Task = {
-      num: this._num++,
-      injected: false,
-      args,
-    };
-    this._taskGenerations.set(task, this._generation);
+    const task: Queue2.Task = { args, injected: false };
+    this._ordered.push(task);
     this.queue.push(task);
     this._next1();
   }
 
   /**
-   * Adds a task in place of another running task.
+   * Replaces an in-flight stage-1 task in place with a list of new tasks,
+   * preserving their position in `_ordered` and prioritizing them at the
+   * front of `queue`.
    */
-  private _inject(list: unknown[], num: number): void {
-    const len = list.length;
-    const shiftDelta = len - 1;
+  private _inject(task: Queue2.Task, list: unknown[]): void {
     this.active--;
+    const injectedTasks: Queue2.Task[] = list.map((arg) => ({
+      args: [arg],
+      injected: true,
+    }));
 
-    // Edit order of items in queue and running.
-    if (shiftDelta > 0) {
-      this._num += shiftDelta;
-      this._offsetAllTaskNums(num, shiftDelta);
-    }
+    const idx = this._ordered.indexOf(task);
+    this._ordered.splice(idx, 1, ...injectedTasks);
+    this.queue.unshift(...injectedTasks);
 
-    // Inject items to the beginning of queue with custom priority.
-    for (let i = len - 1; i >= 0; i--) {
-      const args = list[i];
-      const task: Queue2.Task = {
-        num: num + i,
-        args: [args],
-        injected: true,
-      };
-      this._taskGenerations.set(task, this._generation);
-      this.queue.unshift(task);
-    }
-    for (let i = 0; i < len; i++) {
+    for (let i = 0; i < injectedTasks.length; i++) {
       this._next1();
     }
   }
 
-  /**
-   * Offsets `num` of all lists by given amount.
-   */
-  private _offsetAllTaskNums(num: number, amount: number): void {
-    this._offsetTaskNums('queue', num, amount);
-    this._offsetTaskNums('running1', num, amount);
-    this._offsetTaskNums('running2', num, amount);
-  }
-
-  /**
-   * Offsets `num` in tasks by given amount.
-   */
-  private _offsetTaskNums(
-    listName: 'queue' | 'running1' | 'running2',
-    num: number,
-    amount: number,
-  ): void {
-    for (let i = 0, len = this[listName].length; i < len; i++) {
-      const task = this[listName][i];
-      if (task.num > num) task.num += amount;
-    }
-  }
+  // ---------------------------------------------------------------------------
+  // Stage 1 and stage 2 execution
+  // ---------------------------------------------------------------------------
 
   /**
    * Decrements active count, triggers next queue task, and emits drain when empty.
@@ -165,10 +143,10 @@ class Queue2<
   }
 
   /**
-   * Processes tasks in queue if it can.
+   * Starts the next queued task in stage 1 (`worker1`) if a slot is free.
    */
   private _next1(): void {
-    if (this.concurrency !== undefined && this.active >= this.concurrency) {
+    if (this.active >= this.concurrency) {
       return;
     }
 
@@ -178,20 +156,25 @@ class Queue2<
       return;
     }
 
-    this.running1.push(task);
+    const gen = this._generation;
     this.active++;
-    if (this.concurrency !== undefined && this.active === this.concurrency) {
+    if (this.active === this.concurrency) {
       this.emit('full');
     }
 
     let injected = false;
+    const queue = this;
     const context: Queue2.Worker1Context = {
-      num: task.num,
+      // Computed dynamically so `this.num` stays accurate if earlier tasks
+      // inject or fail before this worker finishes.
+      get num() {
+        return queue._completed + queue._ordered.indexOf(task);
+      },
       injected: task.injected,
       inject: (list: unknown[]) => {
-        if (!this._isCurrentTask(task)) return;
+        if (gen !== this._generation) return;
         injected = true;
-        this._inject(list, task.num);
+        this._inject(task, list);
       },
     };
 
@@ -201,38 +184,33 @@ class Queue2<
       | Queue2.TaskCallback
       | undefined;
 
-    // Add missing arguments.
     padArgs(args, expectedArgs);
 
     const done1 = (err: Error | null | undefined, ...results: unknown[]) => {
-      if (!this._isCurrentTask(task)) {
+      // After `die()`, ignore stale results but still release the active slot.
+      if (gen !== this._generation) {
         this._taskDone();
         return;
       }
-      this.running1.splice(this.running1.indexOf(task), 1);
-      const hasCallback = typeof callback === 'function';
 
+      const hasCallback = typeof callback === 'function';
       if (err) {
-        this._num--;
-        this._offsetAllTaskNums(task.num, -1);
+        const idx = this._ordered.indexOf(task);
+        this._ordered.splice(idx, 1);
         if (hasCallback) {
           callback(err);
         } else {
           this.emit('error', err);
         }
+        // Removing this task may unblock ready tasks queued behind it.
         this._next2();
         this._taskDone();
         return;
       }
 
-      const nextTask: Queue2.Task = {
-        num: task.num,
-        injected: false,
-        callback: hasCallback ? callback : undefined,
-        args: results,
-      };
-      this._taskGenerations.set(nextTask, this._generation);
-      this.running2.push(nextTask);
+      task.callback = hasCallback ? callback : undefined;
+      task.results = results;
+      task.ready = true;
       this._next2();
     };
 
@@ -241,11 +219,10 @@ class Queue2<
         (this.worker1 as Queue2.AnyWorker1).apply(context, args),
       ).then(
         (result) => {
+          // If `this.inject()` was called, the injected tasks replace this one.
           if (!injected) done1(null, result);
         },
-        (err: Error) => {
-          done1(err);
-        },
+        (err: Error) => done1(err),
       );
     } else {
       args.push(done1);
@@ -253,6 +230,9 @@ class Queue2<
     }
   }
 
+  /**
+   * Number of data arguments `worker1` expects before any task callback.
+   */
   private _expectedWorker1Args(): number {
     return this._isWorker1Async
       ? this.worker1.length
@@ -260,18 +240,13 @@ class Queue2<
   }
 
   /**
-   * Looks for the next task in the second queue to run.
+   * Drains ready tasks from the head of `_ordered` into stage 2 (`worker2`).
    */
   private _next2(): void {
-    for (let i = 0, len = this.running2.length; i < len; i++) {
-      const task = this.running2[i];
-      if (task.num === this._current) {
-        this._current++;
-        this.running2.splice(i, 1);
-        this._run(task);
-        this._next2();
-        break;
-      }
+    while (this._ordered[0]?.ready) {
+      const task = this._ordered.shift() as Queue2.Task;
+      this._completed++;
+      this._run(task);
     }
   }
 
@@ -279,9 +254,13 @@ class Queue2<
    * Runs a task through the second worker.
    */
   private _run(task: Queue2.Task): void {
-    const results = task.args.slice();
+    const gen = this._generation;
+    // Preserve original stage-1 results separately from padded/callback call args.
+    const results = (task.results as unknown[]).slice();
+    const callArgs = results.slice();
+
     const done2 = (err?: Error | null) => {
-      if (!this._isCurrentTask(task)) {
+      if (gen !== this._generation) {
         this._taskDone();
         return;
       }
@@ -294,32 +273,27 @@ class Queue2<
     };
 
     if (this._isWorker2Async) {
-      padArgs(task.args, this.worker2.length);
-      Promise.resolve((this.worker2 as Queue2.AnyWorker2)(...task.args)).then(
+      padArgs(callArgs, this.worker2.length);
+      Promise.resolve((this.worker2 as Queue2.AnyWorker2)(...callArgs)).then(
         () => done2(),
         (err: Error) => done2(err),
       );
     } else {
-      padArgs(task.args, this.worker2.length - 1);
-      task.args.push(done2);
-      (this.worker2 as Queue2.AnyWorker2)(...task.args);
+      padArgs(callArgs, this.worker2.length - 1);
+      callArgs.push(done2);
+      (this.worker2 as Queue2.AnyWorker2)(...callArgs);
     }
   }
 
-  private _isCurrentTask(task: Queue2.Task): boolean {
-    return this._taskGenerations.get(task) === this._generation;
-  }
-
   /**
-   * Kills the queue.
+   * Clears queued work and bumps `_generation` so in-flight workers from
+   * before `die()` are ignored when they finish.
    */
   die(): void {
     this._generation++;
-    this._num = 0;
-    this._current = 0;
+    this._completed = 0;
     this.queue = [];
-    this.running1 = [];
-    this.running2 = [];
+    this._ordered = [];
   }
 }
 
@@ -342,10 +316,11 @@ namespace Queue2 {
   ) => void;
 
   export interface Task {
-    num: number;
     injected: boolean;
     args: unknown[];
     callback?: TaskCallback | undefined;
+    results?: unknown[];
+    ready?: boolean;
   }
 
   export interface Worker1Context {
