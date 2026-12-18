@@ -5,6 +5,7 @@ A queue with a unique use case.
 [![npm](https://img.shields.io/npm/v/queue2)](https://www.npmjs.com/package/queue2)
 [![Node.js CI](https://github.com/fent/queue2.js/actions/workflows/nodejs.yml/badge.svg)](https://github.com/fent/queue2.js/actions/workflows/nodejs.yml)
 [![codecov](https://codecov.io/gh/fent/queue2.js/branch/master/graph/badge.svg)](https://codecov.io/gh/fent/queue2.js)
+[![CodSpeed Badge](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/fent/queue2.js)
 
 # Motive
 
