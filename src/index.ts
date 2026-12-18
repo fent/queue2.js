@@ -89,16 +89,15 @@ class Queue2<
     }
 
     return new Promise<TResults>((resolve, reject) => {
-      const callArgs = [...args];
-      padArgs(callArgs, expectedArgs);
-      callArgs.push((err?: Error | null, ...results: unknown[]) => {
+      padArgs(args, expectedArgs);
+      args.push((err?: Error | null, ...results: unknown[]) => {
         if (err) {
           reject(err);
         } else {
           resolve(results as unknown as TResults);
         }
       });
-      this._enqueue(callArgs);
+      this._enqueue(args);
     });
   }
 
@@ -278,7 +277,7 @@ class Queue2<
   private _run(task: Queue2.Task): void {
     const gen = this._generation;
     // Preserve original stage-1 results separately from padded/callback call args.
-    const results = (task.results as unknown[]).slice();
+    const results = task.results as unknown[];
     const callArgs = results.slice();
 
     const done2 = (err?: Error | null) => {
