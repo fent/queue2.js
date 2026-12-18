@@ -30,8 +30,9 @@ class Queue2<
   public worker1: Queue2.Worker1<TArgs, TResults>;
   public worker2: Queue2.Worker2<TResults>;
   public concurrency: number;
-  public queue: Queue2.Task[];
   public active: number;
+  private _queue: Queue2.Task[];
+  private _queueHead = 0;
   private _isWorker1Async: boolean;
   private _isWorker2Async: boolean;
   private _ordered: Queue2.Task[];
@@ -64,10 +65,14 @@ class Queue2<
     this._isWorker1Async = worker1.constructor.name === 'AsyncFunction';
     this._isWorker2Async = worker2.constructor.name === 'AsyncFunction';
     this.concurrency = concurrency;
-    this.queue = [];
+    this._queue = [];
     this._ordered = [];
     this._orderedHead = 0;
     this.active = 0;
+  }
+
+  get queue(): Queue2.Task[] {
+    return this._queue.slice(this._queueHead);
   }
 
   /**
@@ -104,7 +109,7 @@ class Queue2<
   private _enqueue(args: unknown[]): void {
     const task: Queue2.Task = { args, injected: false };
     this._ordered.push(task);
-    this.queue.push(task);
+    this._queue.push(task);
     this._next1();
   }
 
@@ -122,7 +127,8 @@ class Queue2<
 
     const idx = this._ordered.indexOf(task, this._orderedHead);
     this._ordered.splice(idx, 1, ...injectedTasks);
-    this.queue.unshift(...injectedTasks);
+    this._queue = injectedTasks.concat(this._queue.slice(this._queueHead));
+    this._queueHead = 0;
 
     for (let i = 0; i < injectedTasks.length; i++) {
       this._next1();
@@ -152,10 +158,15 @@ class Queue2<
       return;
     }
 
-    const task = this.queue.shift();
-    if (!task) {
+    if (this._queueHead >= this._queue.length) {
       this.emit('empty');
       return;
+    }
+    const task = this._queue[this._queueHead];
+    this._queue[this._queueHead++] = undefined as unknown as Queue2.Task;
+    if (this._queueHead * 2 >= this._queue.length) {
+      this._queue = this._queue.slice(this._queueHead);
+      this._queueHead = 0;
     }
 
     const gen = this._generation;
@@ -303,7 +314,8 @@ class Queue2<
   die(): void {
     this._generation++;
     this._completed = 0;
-    this.queue = [];
+    this._queue = [];
+    this._queueHead = 0;
     this._ordered = [];
     this._orderedHead = 0;
   }
