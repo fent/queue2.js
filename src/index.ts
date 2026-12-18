@@ -35,6 +35,7 @@ class Queue2<
   private _isWorker1Async: boolean;
   private _isWorker2Async: boolean;
   private _ordered: Queue2.Task[];
+  private _orderedHead = 0;
   private _completed = 0;
   private _generation = 0;
 
@@ -65,6 +66,7 @@ class Queue2<
     this.concurrency = concurrency;
     this.queue = [];
     this._ordered = [];
+    this._orderedHead = 0;
     this.active = 0;
   }
 
@@ -118,7 +120,7 @@ class Queue2<
       injected: true,
     }));
 
-    const idx = this._ordered.indexOf(task);
+    const idx = this._ordered.indexOf(task, this._orderedHead);
     this._ordered.splice(idx, 1, ...injectedTasks);
     this.queue.unshift(...injectedTasks);
 
@@ -168,7 +170,11 @@ class Queue2<
       // Computed dynamically so `this.num` stays accurate if earlier tasks
       // inject or fail before this worker finishes.
       get num() {
-        return queue._completed + queue._ordered.indexOf(task);
+        return (
+          queue._completed +
+          queue._ordered.indexOf(task, queue._orderedHead) -
+          queue._orderedHead
+        );
       },
       injected: task.injected,
       inject: (list: unknown[]) => {
@@ -195,7 +201,7 @@ class Queue2<
 
       const hasCallback = typeof callback === 'function';
       if (err) {
-        const idx = this._ordered.indexOf(task);
+        const idx = this._ordered.indexOf(task, this._orderedHead);
         this._ordered.splice(idx, 1);
         if (hasCallback) {
           callback(err);
@@ -243,8 +249,13 @@ class Queue2<
    * Drains ready tasks from the head of `_ordered` into stage 2 (`worker2`).
    */
   private _next2(): void {
-    while (this._ordered[0]?.ready) {
-      const task = this._ordered.shift() as Queue2.Task;
+    while (this._ordered[this._orderedHead]?.ready) {
+      const task = this._ordered[this._orderedHead];
+      this._ordered[this._orderedHead++] = undefined as unknown as Queue2.Task;
+      if (this._orderedHead * 2 >= this._ordered.length) {
+        this._ordered = this._ordered.slice(this._orderedHead);
+        this._orderedHead = 0;
+      }
       this._completed++;
       this._run(task);
     }
@@ -294,6 +305,7 @@ class Queue2<
     this._completed = 0;
     this.queue = [];
     this._ordered = [];
+    this._orderedHead = 0;
   }
 }
 
