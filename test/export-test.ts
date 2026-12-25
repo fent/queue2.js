@@ -1,4 +1,4 @@
-import assert from 'node:assert';
+import assert from 'node:assert/strict';
 import Queue2, { Queue2 as NamedQueue2, Q, Queue } from '..';
 
 describe('Exports', () => {
